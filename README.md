@@ -28,7 +28,7 @@ pip install prodigy-plus-schedule-free==1.9.2
 ## Usage
 ```python
 from prodigyplus.prodigy_plus_schedulefree import ProdigyPlusScheduleFree
-optimizer = ProdigyPlusScheduleFree(model.parameters(), lr=1.0, betas=(0.9, 0.99), beta3=None, 
+optimizer = ProdigyPlusScheduleFree(model.parameters(), lr=1.0, betas=(0.9, 0.99), beta3=None,
                  					weight_decay=0.0, weight_decay_by_lr=True, d0=1e-6, d_coef=1.0,
 							        d_limiter=True, prodigy_steps=0, schedulefree_c=0, eps=1e-8,
 									split_groups=True, split_groups_mean=False,
@@ -111,7 +111,7 @@ This setting can be particularly helpful when training diffusion models, which h
 ## Prodigy FAQ
 **Q: Why doesn't Prodigy ever lower the learning rate?**
 
-The original Prodigy's aim is not to act as a combined learning rate calculator and scheduler. It's meant to ballpark a good learning rate, and leave LR decay to your preferred scheduler (usually cosine). Prodigy + Schedule-Free does combine the two, but it doesn't adjust the LR directly -- in simple terms, it uses a smaller and smaller portion of the averaged updates as training goes on, roughly approximating a 1/t schedule. 
+The original Prodigy's aim is not to act as a combined learning rate calculator and scheduler. It's meant to ballpark a good learning rate, and leave LR decay to your preferred scheduler (usually cosine). Prodigy + Schedule-Free does combine the two, but it doesn't adjust the LR directly -- in simple terms, it uses a smaller and smaller portion of the averaged updates as training goes on, roughly approximating a 1/t schedule.
 
 Looking at `d` alone tells only parts of the story; this is just the LR Prodigy has calculated, minus any internal modifications. A better metric is observing the norm of the weights, you'll see their rate of growth decrease significantly over time, reflecting the small tail of a traditional LR schedule. You can also log `group['effective_lr'] * group['d']`, which gives a much more accurate representation of Schedule-Free's LR.
 
@@ -161,3 +161,43 @@ Test set: Average loss: 0.0337, Accuracy: 9934/10000 (99.34%)
 Test set: Average loss: 0.0345, Accuracy: 9932/10000 (99.32%)
 Test set: Average loss: 0.0352, Accuracy: 9933/10000 (99.33%)
 ```
+
+## Triton step
+**`use_megakernel=True` (default).** The per-parameter loop launches about 47 kernels per parameter tensor - the fp32
+upcasts of the parameter, of `z` and of the gradient, the second moment, `atan2`, the schedule-free lerp, the weight decay
+and two copy-backs - so a LoRA with a few hundred tensors spends most of its step in launch overhead and in re-reading
+the same data. `prodigyplus/megakernel.py` replaces the loop with three Triton kernels that address the parameters where
+they are, through tables of `int64` addresses built once per group. The state is the loop's own (`z`, `p0`, `s`,
+`exp_avg_sq_row`/`col`), so `state_dict()` is unchanged and a checkpoint resumes on either path.
+
+Per step: one program per parameter computes the factored second moment of the gradient and the Prodigy statistics on
+the `1-in-11` subsample, a second applies the row-partial sums and the group accumulators, and a third does the
+Adam-atan2 update, the schedule-free lerp, the decoupled weight decay and the bf16 stochastic rounding.
+
+A rank-64 Anima LoRA (508 tensors, 81.3 M parameters, RTX 3080 Ti Laptop, `eps=None` as in the training config,
+stochastic rounding on):
+
+| step | ms | state | step scratch | launches |
+|---|---|---|---|---|
+| per-parameter loop | 366 | 2.43 B/param | 0.18 B/param | 21 595 |
+| Triton step | **8** | 2.55 B/param | 0.01 B/param | **23** |
+
+The state is what the algorithm needs - `z` (2 B/param), the `1-in-11` `p0`/`s` subsamples (0.36) and the fp32 factored
+second moment (0.06) - plus 0.12 B/param of row-block partials for the step. Neither the arity nor the shapes are baked
+into the compiled code (a table entry is one `tl.load`, the tile sizes are constants, the per-parameter sizes are
+operands), so a LoRA with 500 or 5000 tensors, or with 64 or 8192 wide matrices, compiles the same three kernels once:
+about 1 s on the first step, then nothing.
+
+Notes:
+* Option coverage is deliberately narrow: the schedule-free step with `eps=None` (Adam-atan2), `factored=True`,
+  `factored_fp32=True`, `weight_decay_by_lr` and no bias correction, on 2-D bf16 parameters. Anything else - and
+  `fused_back_pass`, `use_focus`, `use_cautious`, `use_grams`, `use_adopt`, `use_orthograd`, `use_speed`, a 1-D parameter
+  or a step where some parameter has no gradient - keeps the per-parameter loop. `use_megakernel=False` forces the loop.
+* The dither is Triton's Philox: the seed carries the step, the offset separates the parameters and the elements, and two
+  of the four streams of one call cover the parameter and `z`. It is not PyTorch's stream and does not need to be -
+  stochastic rounding only needs an unbiased dither, which the low 16 mantissa bits give (it rounds up with probability
+  equal to the fractional part, exactly like `copy_stochastic_`).
+* Loading a checkpoint casts state tensors to the parameter's dtype, which turns the fp32 factored second moment into
+  bf16; the kernel path restores fp32 (as `factored_fp32=True` asks) the first time it sees a loaded state.
+* `state_dict()` shares storage with the live state, as in any PyTorch optimiser, so a checkpoint has to be serialized
+  before a second optimizer can use it.
