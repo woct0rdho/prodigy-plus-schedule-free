@@ -379,6 +379,9 @@ class KernelState:
         return tables
 
 
+torch.serialization.add_safe_globals([KernelState])
+
+
 def megakernel_supported(group) -> bool:
     """The step of the current training config: schedule-free, Adam-atan2, factored fp32 second moment, no clip."""
     params = group["params"]
