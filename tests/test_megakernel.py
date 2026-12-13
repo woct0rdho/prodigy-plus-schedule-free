@@ -182,8 +182,79 @@ def test_parameters_actually_move():
     assert moved > 0.2, moved  # d0=0.1 and lr=1: the step size is O(0.1), so a bf16 parameter has to move visibly
 
 
+def fresh_lora_pair(dtype=torch.bfloat16):
+    """`lora_down`/`lora_up` as kohya builds them: `lora_up` is zero, so `lora_down`'s gradient is exactly zero."""
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    down = torch.nn.Parameter((torch.randn((64, 2048), generator=gen, device="cuda") * 0.05).to(dtype))
+    up = torch.nn.Parameter(torch.zeros((2048, 64), device="cuda", dtype=dtype))
+    return [down, up]
+
+
+def step_fresh_lora(fast, steps=2, dtype=torch.bfloat16):
+    params = fresh_lora_pair(dtype)
+    # the exact comparison needs the same rounding as the reference
+    opt = build(params, fast, stochastic_rounding=False)
+    for step in range(steps):
+        # a zero `lora_up` gives `lora_down` a gradient of exactly zero
+        params[0].grad = torch.zeros((64, 2048), device="cuda", dtype=dtype)
+        gen = torch.Generator(device="cuda").manual_seed(step)
+        params[1].grad = (torch.randn((2048, 64), generator=gen, device="cuda") * 0.01).to(dtype)
+        opt.step()
+        for p in params:
+            p.grad = None
+    return params, opt
+
+
+def test_a_zero_gradient_parameter_is_not_written_as_nan():
+    """A fresh LoRA has an all-zero `lora_up`, so `lora_down`'s gradient is zero and every factor of its factored second
+    moment is still zero. `get_denom` divides the row factor by `row_var.mean(...).add_(1e-30)`. The kernel has to add
+    the same epsilon, or it divides 0 by 0 and writes NaN into the parameter, its `z` and the next forward pass."""
+    kernel_params, kernel_opt = step_fresh_lora(True)
+    ref_params, _ = step_fresh_lora(False)
+    assert state(kernel_opt) is not None
+    for a, b in zip(kernel_params, ref_params):
+        assert torch.isfinite(a).all(), "the zero-gradient parameter came back as NaN/inf"
+        assert relative_mean_difference(a, b) < 5e-3
+    # a zero denominator leaves the parameter with the zero gradient exactly where it was
+    assert torch.equal(kernel_params[0], ref_params[0])
+
+
+def test_an_all_zero_parameter_reads_p0_as_zero():
+    """`initialise_state_internal` stores a single zero as `p0` when no element of the parameter is positive, and the
+    reference's `p0 - sliced_data` broadcasts it. The kernel indexes `p0` at the subsample's flat index, so it has to
+    read it as zeros instead of running off the end of a one-element tensor (which corrupts the Prodigy numerator)."""
+    results = {}
+    gen = torch.Generator(device="cuda")
+    for fast in (True, False):
+        gen.manual_seed(0)  # the same parameter values on both paths
+        # fp32, as a LoRA is under `mixed_precision='bf16'` without `--full_bf16`: no rounding on the copy back
+        params = [
+            torch.nn.Parameter(torch.zeros((2048, 64), device="cuda")),
+            torch.nn.Parameter(torch.randn((2048, 64), generator=gen, device="cuda") * 0.05),
+        ]
+        opt = build(params, fast, stochastic_rounding=False)
+        for step in range(6):
+            set_grads(params, seed=100 + step)
+            opt.step()
+            for p in params:
+                p.grad = None
+        group = opt.param_groups[0]
+        assert opt.state[params[0]]["p0"].numel() == 1  # the scalar this test is about
+        results[fast] = (group["d"], group["d_numerator"], group["d_denom"], [p.detach().clone() for p in params])
+        if fast:
+            assert state(opt) is not None
+
+    d_k, num_k, den_k, params_k = results[True]
+    d_r, num_r, den_r, params_r = results[False]
+    assert d_k == pytest.approx(d_r, rel=1e-6)
+    assert num_k == pytest.approx(num_r, rel=1e-2, abs=1e-9)
+    assert den_k == pytest.approx(den_r, rel=1e-2, abs=1e-9)
+    for a, b in zip(params_k, params_r):
+        assert relative_mean_difference(a, b) < 5e-3
+
+
 def test_only_the_step_scratch_is_added_to_the_state():
-    """The state is the reference loop's own (`z`, `p0`, `s`, the factored second moment); the kernels add only scratch."""
+    """The state is the reference loop's own (`z`, `p0`, `s`, the factored second moment). The kernels add only scratch."""
     params = make_params()
     opt = build(params)
     set_grads(params, seed=11)
@@ -231,7 +302,7 @@ def test_state_dict_round_trip():
 def test_a_per_parameter_state_resumes_on_the_kernel_path():
     """The kernel path stores no format of its own, so a state from the loop resumes on it.
 
-    `use_megakernel` is a hyperparameter, so `state_dict` carries the source optimizer's value; switching paths is a
+    `use_megakernel` is a hyperparameter, so `state_dict` carries the source optimizer's value. Switching paths is a
     matter of setting it on the loaded group. A reloaded checkpoint has lost the fp32 dtype of the factored second moment
     (torch casts state tensors to the parameter's dtype), which the kernel path restores.
     """

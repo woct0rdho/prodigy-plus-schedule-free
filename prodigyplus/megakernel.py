@@ -19,7 +19,7 @@ Per step:
 
 1. `_stats_kernel` (one program per parameter): the factored second moment of the gradient and the Prodigy statistics on
    the `1-in-slice_p` subsample. The factor reduced over the columns is complete within a row block, so it is updated in
-   place; the factor reduced over the rows needs a sum across blocks, so each block writes a partial for the next kernel.
+   place. The factor reduced over the rows needs a sum across blocks, so each block writes a partial for the next kernel.
 2. `_finalize_kernel` (one program per parameter, plus one for the group): the row-partial sum and the Prodigy
    accumulators.
 3. `_update_kernel` (one program per parameter): the Adam-atan2 update, the schedule-free lerp of `y`, the decoupled
@@ -28,8 +28,8 @@ Per step:
 A 2-D parameter of shape `(R, C)` has two factors: `pc` of length `C` (mean of squares over the `R` rows) and `pr` of
 length `R` (mean over the `C` columns). Which of the two the reference code calls `row` and which it calls `col` depends
 on which axis is larger, and so does the normalisation: for `R >= C` the per-column factor is divided by itself plus
-1e-30, and for `R < C` the per-row factor is divided by its mean. Both end up as `sqrt(nc[c] * nr[r])`, so only the
-update kernel's scalar prelude needs to know the orientation.
+1e-30, and for `R < C` the per-row factor is divided by its mean plus 1e-30. Both end up as `sqrt(nc[c] * nr[r])`, so
+only the update kernel's scalar prelude needs to know the orientation.
 
 The numerics follow the reference step: fp32 second moment, the `s` EMA rounded to bf16 after each of its two halves, the
 d-statistics summed per parameter first and then across the group in fp32, and the rounding dithering the low 16 mantissa
@@ -53,7 +53,7 @@ from triton.language.extra import libdevice
 BLOCK_R = 32
 BLOCK_C = 64
 
-# slots of the per-step scalar tensor; constexpr so the kernels can read them as module globals, and `__index__` keeps
+# slots of the per-step scalar tensor. constexpr so the kernels can read them as module globals, and `__index__` keeps
 # them usable as list indices on the host side
 _S_DLR, _S_D, _S_BETA2, _S_BETA3, _S_CKP1, _S_XY, _S_DECAY, _S_DUPDATE, _S_VALUE2 = (
     tl.constexpr(slot) for slot in range(9)
@@ -240,12 +240,15 @@ def _update_kernel(
     decay = tl.load(scalars + _S_DECAY)
 
     # the reference divides the per-column factor by itself plus 1e-30 when the parameter is at least as tall as it is
-    # wide, and the per-row factor by its mean when it is wider than tall; 1.0 keeps the other case a plain multiply
+    # wide, and the per-row factor by its mean when it is wider than tall. 1.0 keeps the other case a plain multiply.
+    # The 1e-30 is `get_denom`'s `row_var.mean(...).add_(1e-30)`: without it a parameter whose factor is still all
+    # zeros (a fresh LoRA's `lora_down`, whose gradient is zero while every `lora_up` is zero) divides 0 by 0 and the
+    # whole parameter is written as NaN.
     pr_total = 0.0
     for r0 in range(0, rows, BLOCK_R):
         offs_r = r0 + tl.arange(0, BLOCK_R)
         pr_total += tl.sum(tl.load(pr + offs_r, mask=offs_r < rows, other=0.0))
-    pr_mean = tl.where(flip != 0, pr_total / rows, 1.0)
+    pr_mean = tl.where(flip != 0, pr_total / rows + 1e-30, 1.0)
 
     for r0 in range(0, rows, BLOCK_R):
         offs_r = r0 + tl.arange(0, BLOCK_R)
@@ -263,7 +266,7 @@ def _update_kernel(
             col_factor = tl.where(flip != 0, pc_value, pc_value / (pc_value + 1e-30))
             denom = tl.sqrt(col_factor[None, :] * row_factor[:, None])
             update = libdevice.atan2(g * d, denom) * _ATAN2_A
-            update = update + decay * y  # decoupled weight decay at Y; the learning rate scales it below
+            update = update + decay * y  # decoupled weight decay at Y. The learning rate scales it below
             y_new = y + ckp1 * (z_old - y) - (dlr * xy_step) * update
             z_new = z_old - dlr * update
             if STOCHASTIC:
@@ -291,6 +294,7 @@ class KernelState:
         self._scratch: dict[int, dict[str, torch.Tensor]] = {}
         self._tables: dict[str, torch.Tensor] | None = None
         self._grads: list[int] = []
+        self._zero_p0: torch.Tensor | None = None  # stands in for the scalar `p0` of an all-zero parameter
 
     def scratch(self, index: int, rows: int, cols: int) -> dict[str, torch.Tensor]:
         """One parameter's row-block partials and its two accumulators, allocated on first use."""
@@ -339,12 +343,17 @@ class KernelState:
         entries["t_param"] = [p.data_ptr() for p in params]
         entries["t_grad"] = grad_ptrs
         max_numel = max(p.numel() for p in params)
+        # `p0` is a single zero for a parameter that has none positive (`initialise_state_internal`), and the kernel
+        # reads it at the subsample's flat index. Point those parameters at one shared buffer of zeros instead, which
+        # is what the reference's broadcast means, rather than reading past the end of a one-element tensor.
+        if getattr(self, "_zero_p0", None) is None or self._zero_p0.numel() < max_numel // _SLICE_P + 1:
+            self._zero_p0 = torch.zeros(max_numel // _SLICE_P + 1, dtype=torch.bfloat16, device=device)
         for index, p in enumerate(params):
             state = optimizer.state[p]
             rows, cols = p.shape
             dr, _ = state["exp_avg_sq_metadata"]
             flip = 1 if int(dr) == 1 else 0
-            # `pc` is the factor over the columns; it is `exp_avg_sq_col` when the reference code flips the roles
+            # `pc` is the factor over the columns. It is `exp_avg_sq_col` when the reference code flips the roles
             row, col = state["exp_avg_sq_row"], state["exp_avg_sq_col"]
             pc, pr = (col, row) if flip else (row, col)
             for name, tensor, dtype in (
@@ -356,13 +365,16 @@ class KernelState:
                 ("exp_avg_sq_col", col, torch.float32),
             ):
                 if tensor is not None and tensor.dtype != dtype:
-                    return None  # not what the kernels take; the per-parameter loop handles this state
+                    return None  # not what the kernels take. The per-parameter loop handles this state
             scratch = self.scratch(index, rows, cols)
-            # `p0`/`s` are dropped once `prodigy_steps` is reached; the kernel does not read them then, so any pointer
+            # `p0`/`s` are dropped once `prodigy_steps` is reached. The kernel does not read them then, so any pointer
             # will do, and the accumulator is always allocated
             unused = scratch["dot"].data_ptr()
+            p0 = state.get("p0")
             entries["t_z"].append(state["z"].data_ptr())
-            entries["t_p0"].append(state["p0"].data_ptr() if "p0" in state else unused)
+            entries["t_p0"].append(
+                unused if p0 is None else (self._zero_p0.data_ptr() if p0.numel() == 1 else p0.data_ptr())
+            )
             entries["t_s"].append(state["s"].data_ptr() if "s" in state else unused)
             entries["t_pc"].append(pc.data_ptr())
             entries["t_pr"].append(pr.data_ptr())
@@ -430,7 +442,7 @@ def step_megakernel(optimizer, group) -> bool:
         for p in params:
             per_param = optimizer.initialise_state(p, group)  # `z`, `p0`, `s` and the factored second moment
             for name in ("exp_avg_sq_row", "exp_avg_sq_col"):
-                # a state dict is reloaded in the parameter's dtype, so `factored_fp32` factors come back bf16; the step
+                # a state dict is reloaded in the parameter's dtype, so `factored_fp32` factors come back bf16. The step
                 # works in fp32 and `factored_fp32` asks for fp32, so restore it rather than lose the mantissa
                 if per_param[name].dtype != torch.float32:
                     per_param[name] = per_param[name].float()
@@ -466,7 +478,7 @@ def step_megakernel(optimizer, group) -> bool:
     tables = state.tables(optimizer, params)
     if tables is None:
         return False
-    # the dither is what makes a bf16 store unbiased; an fp32 parameter is written exactly
+    # the dither is what makes a bf16 store unbiased. An fp32 parameter is written exactly
     param_fp32 = params[0].dtype == torch.float32
     stochastic = group["stochastic_rounding"] and not param_fp32
     seed = torch.cuda.initial_seed()
